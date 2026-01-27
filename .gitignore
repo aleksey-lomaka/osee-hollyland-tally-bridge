@@ -1,0 +1,19 @@
+Python cache
+
+pycache/
+*.pyc
+
+Docker artifacts
+
+*.tar
+*.log
+
+System files
+
+.DS_Store
+Thumbs.db
+
+IDE settings
+
+.vscode/
+.idea/
