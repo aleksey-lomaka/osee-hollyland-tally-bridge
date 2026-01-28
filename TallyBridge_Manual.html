@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Tally Bridge Manual</title>
+    <style>
+        :root {
+            --bg-color: #121212;
+            --card-bg: #1e1e1e;
+            --text-main: #e0e0e0;
+            --text-muted: #a0a0a0;
+            --accent: #4dabf7;
+            --accent-hover: #3b8dbf;
+            --code-bg: #2d2d2d;
+            --border: #333;
+            --success: #2f9e44;
+        }
+
+        body {
+            background-color: var(--bg-color);
+            color: var(--text-main);
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            margin: 0;
+            padding: 40px 20px;
+            line-height: 1.6;
+        }
+
+        .container {
+            max-width: 800px;
+            margin: 0 auto;
+        }
+
+        /* Header */
+        header {
+            text-align: center;
+            margin-bottom: 40px;
+            border-bottom: 1px solid var(--border);
+            padding-bottom: 20px;
+        }
+
+        h1 {
+            margin: 0;
+            font-size: 2.5rem;
+            letter-spacing: 2px;
+            text-transform: uppercase;
+            background: linear-gradient(45deg, #4dabf7, #74c0fc);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+
+        .subtitle {
+            font-size: 0.9rem;
+            color: var(--text-muted);
+            margin-top: 5px;
+            text-transform: uppercase;
+            letter-spacing: 1px;
+        }
+
+        .description {
+            margin-top: 15px;
+            color: var(--text-muted);
+            font-size: 0.95rem;
+            max-width: 600px;
+            margin-left: auto;
+            margin-right: auto;
+        }
+
+        /* Sections (Spoilers) */
+        details {
+            background-color: var(--card-bg);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            margin-bottom: 15px;
+            overflow: hidden;
+            transition: all 0.3s ease;
+        }
+
+        details[open] {
+            border-color: var(--accent);
+            box-shadow: 0 4px 20px rgba(0,0,0,0.3);
+        }
+
+        summary {
+            padding: 15px 20px;
+            cursor: pointer;
+            font-weight: 600;
+            font-size: 1.1rem;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            user-select: none;
+            outline: none;
+        }
+
+        summary::-webkit-details-marker {
+            display: none;
+        }
+
+        summary::after {
+            content: '+';
+            font-size: 1.5rem;
+            color: var(--accent);
+            transition: transform 0.2s;
+        }
+
+        details[open] summary::after {
+            transform: rotate(45deg);
+        }
+
+        .content {
+            padding: 0 20px 20px 20px;
+            border-top: 1px solid var(--border);
+        }
+
+        /* Steps */
+        .step {
+            margin-bottom: 20px;
+        }
+        .step-title {
+            color: var(--accent);
+            font-weight: bold;
+            display: block;
+            margin-bottom: 8px;
+            margin-top: 20px;
+        }
+
+        /* Code Blocks */
+        .code-wrapper {
+            position: relative;
+            margin-top: 10px;
+        }
+
+        pre {
+            background-color: var(--code-bg);
+            padding: 15px;
+            border-radius: 6px;
+            overflow-x: auto;
+            font-family: 'Consolas', 'Monaco', monospace;
+            font-size: 0.9rem;
+            color: #d4d4d4;
+            border: 1px solid var(--border);
+            margin: 0;
+        }
+
+        .copy-btn {
+            position: absolute;
+            top: 8px;
+            right: 8px;
+            background-color: var(--bg-color);
+            border: 1px solid var(--border);
+            color: var(--text-muted);
+            padding: 5px 10px;
+            border-radius: 4px;
+            font-size: 0.8rem;
+            cursor: pointer;
+            transition: all 0.2s;
+            display: flex;
+            align-items: center;
+            gap: 5px;
+        }
+
+        .copy-btn:hover {
+            background-color: var(--accent);
+            color: #fff;
+            border-color: var(--accent);
+        }
+
+        .copy-btn.copied {
+            background-color: var(--success);
+            color: #fff;
+            border-color: var(--success);
+        }
+
+        /* Footer */
+        footer {
+            text-align: center;
+            margin-top: 50px;
+            font-size: 0.8rem;
+            color: #555;
+        }
+
+        /* Mobile Adjustments */
+        @media (max-width: 600px) {
+            body { padding: 20px 10px; }
+            h1 { font-size: 2rem; }
+        }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <header>
+        <h1>TALLY BRIDGE</h1>
+        <div class="subtitle">by Live Stream Lab</div>
+        <div class="description">
+            Полное руководство по развертыванию Docker-контейнера для синхронизации Tally между OSEE GoStream и Hollyland Wireless на роутерах Mikrotik hAP ax2.
+        </div>
+    </header>
+
+    <!-- STEP 1 -->
+    <details>
+        <summary>1. Подготовка роутера (Только один раз)</summary>
+        <div class="content">
+            <p>Если роутер новый, необходимо установить пакет поддержки контейнеров.</p>
+            
+            <span class="step-title">Шаг А: Установка пакета</span>
+            <ol>
+                <li>Скачайте <b>Extra packages</b> для архитектуры <b>ARM64</b> с сайта <a href="https://mikrotik.com/download" target="_blank" style="color:var(--accent)">mikrotik.com</a>.</li>
+                <li>Извлеките файл <code>container-7.xx.npk</code>.</li>
+                <li>Загрузите его в меню <b>Files</b> роутера.</li>
+                <li>Выполните перезагрузку: <code>/system reboot</code>.</li>
+            </ol>
+
+            <span class="step-title">Шаг Б: Активация режима</span>
+            <p>Откройте терминал и введите команду. После этого следуйте инструкциям (потребуется нажать кнопку Reset или отключить питание).</p>
+            <div class="code-wrapper">
+                <pre><code>/system/device-mode/update container=yes</code></pre>
+                <button class="copy-btn" onclick="copyCode(this)">Copy</button>
+            </div>
+        </div>
+    </details>
+
+    <!-- STEP 2 -->
+    <details>
+        <summary>2. Настройка сети (VETH & Bridge)</summary>
+        <div class="content">
+            <p>Эти команды настраивают виртуальный интерфейс и переменные окружения. Выполнять один раз.</p>
+            <div class="code-wrapper">
+                <pre><code># 1. Создание VETH интерфейса (IP контейнера .9)
+/interface veth
+add name=veth-tally address=192.168.88.9/24 gateway=192.168.88.1
+
+# 2. Добавление в основной мост (обычно "bridge")
+/interface bridge port
+add bridge=bridge interface=veth-tally
+
+# 3. Переменные окружения
+/container envs
+remove [find name="tally_envs"]
+add name=tally_envs key=TZ value="Europe/Moscow"
+add name=tally_envs key=PYTHONUNBUFFERED value="1"
+
+# 4. Настройка NAT (если не включено по умолчанию)
+/ip firewall nat
+add action=masquerade chain=srcnat out-interface-list=WAN comment="defconf: masquerade" disabled=no
+
+:log info "Network Setup Complete"</code></pre>
+                <button class="copy-btn" onclick="copyCode(this)">Copy</button>
+            </div>
+        </div>
+    </details>
+
+    <!-- STEP 3 -->
+    <details open>
+        <summary>3. Установка / Обновление контейнера</summary>
+        <div class="content">
+            <p>Так как hAP ax2 имеет мало памяти, мы используем <b>RAM-диск</b>. Этот блок команд используется для первоначальной установки или обновления версии.</p>
+            <p><i>Убедитесь, что файл <code>tally-bridge.tar</code> загружен в корень Files.</i></p>
+            
+            <div class="code-wrapper">
+                <pre><code># 1. Остановка и удаление старого
+/container/stop [find tag="tally-bridge:latest"]
+:delay 2s
+/container/remove [find tag="tally-bridge:latest"]
+:delay 2s
+
+# 2. Полная очистка RAM диска
+/disk/remove [find slot="ramdisk"]
+:delay 1s
+/disk/add type=tmpfs tmpfs-max-size=100M slot=ramdisk
+:delay 2s
+
+# 3. Установка из образа
+/container/add file=tally-bridge.tar interface=veth-tally envlist=tally_envs root-dir=ramdisk/tally cmd="python -u tally_bridge.py" logging=yes
+:delay 10s
+
+# 4. Запуск
+/container/start [find tag="tally-bridge:latest"]
+:put "Container Installed & Started."</code></pre>
+                <button class="copy-btn" onclick="copyCode(this)">Copy</button>
+            </div>
+        </div>
+    </details>
+
+    <!-- STEP 4 -->
+    <details>
+        <summary>4. Настройка Автозапуска</summary>
+        <div class="content">
+            <p>При перезагрузке RAM-диск очищается. Нам нужен скрипт, который будет автоматически восстанавливать работу контейнера при включении питания.</p>
+            
+            <span class="step-title">Шаг 1: Создание скрипта (System -> Scripts)</span>
+            <p>Название: <code>start-tally-container</code>. Политики: <code>reboot, read, write, policy, test</code>.</p>
+            <div class="code-wrapper">
+                <pre><code>:log info "[TallyBridge] Auto-start script checking..."
+# Ждем инициализацию дисков
+:delay 15s
+
+# Ищем контейнер по тегу и перебираем (безопасно)
+:foreach i in=[/container find tag="tally-bridge:latest"] do={
+    :local status [/container get $i status]
+    :if ($status = "stopped") do={
+        :log info "[TallyBridge] Container is stopped. Starting..."
+        /container start $i
+    } else={
+        :log info ("[TallyBridge] Container status: " . $status)
+    }
+}</code></pre>
+                <button class="copy-btn" onclick="copyCode(this)">Copy</button>
+            </div>
+
+            <span class="step-title">Шаг 2: Добавление в Scheduler (Планировщик)</span>
+            <div class="code-wrapper">
+                <pre><code>/system scheduler
+add name=boot-tally on-event=start-tally-container policy=\
+    ftp,reboot,read,write,policy,test,password,sniff,sensitive,romon \
+    start-time=startup</code></pre>
+                <button class="copy-btn" onclick="copyCode(this)">Copy</button>
+            </div>
+        </div>
+    </details>
+
+    <!-- INFO -->
+    <details>
+        <summary>5. Использование Web Interface</summary>
+        <div class="content">
+            <p>После запуска управление доступно по адресу:</p>
+            <h2 style="text-align: center; color: var(--accent);"><a href="http://192.168.88.9:9090" target="_blank" style="color: inherit; text-decoration: none;">http://192.168.88.9:9090</a></h2>
+            
+            <ul>
+                <li><b>OSEE GoStream:</b> Должен автоматически определиться (Status: Connected).</li>
+                <li><b>Hollyland:</b> В настройках базы укажите IP <code>192.168.88.9</code> и порт <code>8099</code>.</li>
+                <li><b>Proxy Mode:</b> Для диагностики можно переключить режим и указать IP реального vMix.</li>
+            </ul>
+        </div>
+    </details>
+
+    <footer>
+        &copy; 2026 Live Stream Lab. Tally Bridge Project.
+    </footer>
+</div>
+
+<script>
+    function copyCode(btn) {
+        // Find the code element inside the wrapper
+        const codeBlock = btn.previousElementSibling.querySelector('code');
+        const text = codeBlock.innerText;
+
+        navigator.clipboard.writeText(text).then(() => {
+            // Visual feedback
+            const originalText = btn.innerText;
+            btn.innerText = 'Copied!';
+            btn.classList.add('copied');
+
+            setTimeout(() => {
+                btn.innerText = originalText;
+                btn.classList.remove('copied');
+            }, 2000);
+        }).catch(err => {
+            console.error('Failed to copy: ', err);
+            btn.innerText = 'Error';
+        });
+    }
+</script>
+
+</body>
+</html>
