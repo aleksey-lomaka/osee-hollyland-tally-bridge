@@ -287,25 +287,37 @@ add action=masquerade chain=srcnat out-interface-list=WAN comment="defconf: masq
     <details>
         <summary>4. Настройка Автозапуска</summary>
         <div class="content">
-            <p>При перезагрузке RAM-диск очищается. Нам нужен скрипт, который будет автоматически восстанавливать работу контейнера при включении питания.</p>
+            <p>При перезагрузке RAM-диск очищается. Нам нужен скрипт, который будет автоматически переустанавливать и запускать контейнер при включении питания.</p>
             
             <span class="step-title">Шаг 1: Создание скрипта (System -> Scripts)</span>
             <p>Название: <code>start-tally-container</code>. Политики: <code>reboot, read, write, policy, test</code>.</p>
             <div class="code-wrapper">
-                <pre><code>:log info "[TallyBridge] Auto-start script checking..."
-# Ждем инициализацию дисков
-:delay 15s
+                <pre><code>:log info "[TallyBridge] Boot sequence initiated. Waiting for system..."
+# Ждем 20 секунд инициализации дисков и сети
+:delay 20s
 
-# Ищем контейнер по тегу и перебираем (безопасно)
-:foreach i in=[/container find tag="tally-bridge:latest"] do={
-    :local status [/container get $i status]
-    :if ($status = "stopped") do={
-        :log info "[TallyBridge] Container is stopped. Starting..."
-        /container start $i
-    } else={
-        :log info ("[TallyBridge] Container status: " . $status)
-    }
-}</code></pre>
+:log info "[TallyBridge] Removing old container config..."
+# Игнорируем ошибки, если контейнера нет
+:do { /container/stop [find tag="tally-bridge:latest"] } on-error={}
+:delay 5s
+:do { /container/remove [find tag="tally-bridge:latest"] } on-error={}
+:delay 5s
+
+:log info "[TallyBridge] Recreating RAM disk..."
+:do { /disk/remove [find slot="ramdisk"] } on-error={}
+:delay 2s
+/disk/add type=tmpfs tmpfs-max-size=100M slot=ramdisk
+:delay 2s
+
+:log info "[TallyBridge] Installing container from TAR..."
+# Файл tally-bridge.tar должен лежать в Files
+/container/add file=tally-bridge.tar interface=veth-tally envlist=tally_envs root-dir=ramdisk/tally cmd="python -u tally_bridge.py" logging=yes
+# Даем время на распаковку
+:delay 20s
+
+:log info "[TallyBridge] Starting container..."
+/container/start [find tag="tally-bridge:latest"]
+:log info "[TallyBridge] Startup complete."</code></pre>
                 <button class="copy-btn" onclick="copyCode(this)">Copy</button>
             </div>
 
