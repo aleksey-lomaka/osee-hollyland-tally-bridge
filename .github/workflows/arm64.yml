@@ -1,0 +1,27 @@
+name: Tally ARM64
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m unittest -v
+      - run: |
+          docker build --platform linux/arm64 -t tally-bridge:latest .
+          docker save -o tally-bridge.tar tally-bridge:latest
+          sha256sum tally-bridge.tar tally_bridge.py > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tally-arm64
+          path: |
+            tally-bridge.tar
+            tally_bridge.py
+            SHA256SUMS
+            deploy.py
+            start.py
+            V27.md

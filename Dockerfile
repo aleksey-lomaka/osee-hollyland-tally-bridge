@@ -1,6 +1,6 @@
-FROM python:3.9-alpine
+FROM python:3.12-alpine
 WORKDIR /app
-COPY tally_bridge.py .
+COPY tally_bridge.py start.py .
 
 # OSEE UDP
 EXPOSE 19018/udp
@@ -11,4 +11,4 @@ EXPOSE 8099/tcp
 # Web UI
 EXPOSE 9090/tcp
 
-CMD ["python", "-u", "tally_bridge.py"]
+CMD ["python", "-u", "start.py"]

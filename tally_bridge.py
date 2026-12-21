@@ -1,3 +1,4 @@
+import hashlib
 import asyncio
 import socket
 import json
@@ -8,14 +9,21 @@ import re
 from collections import deque
 
 # --- КОНФИГУРАЦИЯ ---
-VERSION = "v26 (Release)"
+VERSION = "v27-rc1"
+with open(__file__, "rb") as source:
+    BUILD = hashlib.sha256(source.read()).hexdigest()
 WEB_PORT = 9090
 VMIX_PORT = 8099
 OSEE_PORT = 19018
 LOG_FILE = "traffic.log"
 
 VMIX_TALLY_LENGTH = 16 
-POLL_INTERVAL = 0.04 # 40ms polling
+POLL_INTERVAL = 0.02
+TIMEOUT = 1.0
+AUX_CHANNEL = int(os.getenv("AUX_CHANNEL", "0"))
+AUX_ID = os.getenv("AUX_ID", "AUX").strip().upper()
+if not 0 <= AUX_CHANNEL <= 16:
+    raise ValueError("AUX_CHANNEL must be 0..16")
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("Bridge")
@@ -35,7 +43,12 @@ class AppState:
         self.hollyland_client = None
         self.hollyland_subscribed = False
         
-        self.active_writer = None
+        self.clients = {}
+        self.fresh = {}
+        self.raw = {}
+        self.samples = deque(maxlen=40)
+        self.changed_at = 0
+        self.last_ms = None
         
         self.pgm_list = []
         self.pvw_list = []
@@ -47,7 +60,16 @@ class AppState:
         self.stats = {"osee_rx": 0, "osee_tx": 0, "hl_tx": 0}
         self.logs = deque(maxlen=50)
 
+    def notify(self):
+        self.changed_at = time.monotonic()
+        for event in self.clients.values():
+            event.set()
+
     def reset_state(self):
+        self.fresh.clear()
+        self.raw.clear()
+        for writer in list(self.clients):
+            writer.close()
         self.osee_ip = None
         self.osee_connected_state = False
         self.hollyland_connected = False
@@ -72,8 +94,10 @@ def log_packet(direction, data):
         hex_data = " ".join("{:02x}".format(c) for c in data)
         ascii_data = "".join((chr(c) if 32 <= c <= 126 else '.') for c in data)
         line = f"[{t_str}] {direction} | LEN:{len(data)} | HEX: {hex_data} | ASCII: {ascii_data}\n"
+        if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) >= 1024*1024:
+            os.replace(LOG_FILE, LOG_FILE + ".1")
         with open(LOG_FILE, "a", encoding="utf-8") as f: f.write(line)
-    except: pass
+    except Exception: logger.debug("Operation failed", exc_info=True)
 
 # --- HTTP SERVER ---
 async def http_handler(reader, writer):
@@ -92,23 +116,15 @@ async def http_handler(reader, writer):
             response_body = HTML_TEMPLATE.replace("{{VERSION}}", VERSION)
         
         elif path == "/api/status":
-            now = time.time()
-            if state.osee_connected_state and (now - state.osee_last_rx_time > 5.0):
-                state.osee_connected_state = False
-                state.osee_ip = None 
-                state.log("OSEE Connection Lost (Timeout)", "WARNING")
-
-            ui_tally = [0] * 8
-            src_pgm = [state.test_pgm] if state.test_mode else state.pgm_list
-            src_pvw = [state.test_pvw] if state.test_mode else state.pvw_list
-            
-            for i in range(8):
-                ch = i + 1
-                if ch in src_pvw: ui_tally[i] = 2
-                if ch in src_pgm: ui_tally[i] = 1
-
+            ui_tally = list(map(int, get_emulator_tally_string().split()[2]))
             response_body = json.dumps({
                 "version": VERSION,
+                "build": BUILD,
+                "slot": os.path.basename(__file__),
+                "osee_samples": list(state.samples),
+                "stats": state.stats,
+                "last_dispatch_ms": state.last_ms,
+                "aux_channel": AUX_CHANNEL,
                 "mode": state.mode,
                 "real_vmix_ip": state.real_vmix_ip,
                 "osee_ip": state.osee_ip,
@@ -128,17 +144,13 @@ async def http_handler(reader, writer):
                 for p in query.split("&"):
                     if "=" in p:
                         k, v = p.split("=")
-                        if k == "mode": state.mode = v
+                        if k == "mode" and v in ("BRIDGE", "PROXY"): state.mode = v
                         if k == "ip": 
                             new_ip = v.strip()
                             if len(new_ip) > 6: state.real_vmix_ip = new_ip
             
             state.log(f"Config Applied: Mode={state.mode}", "WARNING")
             state.reset_state()
-            if state.active_writer:
-                try: state.active_writer.close()
-                except: pass
-                state.active_writer = None
             response_body = "OK"
             ctype = "text/plain"
 
@@ -159,6 +171,7 @@ async def http_handler(reader, writer):
         
         elif path == "/api/toggle_test":
             state.test_mode = not state.test_mode
+            state.notify()
             state.log(f"Test Mode: {state.test_mode}", "WARNING")
             response_body = "OK"
             ctype = "text/plain"
@@ -179,10 +192,10 @@ async def http_handler(reader, writer):
         resp = "\r\n".join(headers) + "\r\n\r\n" + response_body
         writer.write(resp.encode('utf-8'))
         await writer.drain()
-    except: pass
+    except Exception: logger.debug("Operation failed", exc_info=True)
     finally:
         try: writer.close()
-        except: pass
+        except Exception: logger.debug("Operation failed", exc_info=True)
 
 # --- OSEE UDP ---
 class OseeProtocol(asyncio.DatagramProtocol):
@@ -191,50 +204,93 @@ class OseeProtocol(asyncio.DatagramProtocol):
         asyncio.create_task(self.poll_loop())
 
     def datagram_received(self, data, addr):
-        if state.mode != "BRIDGE": return
-        msg = data.decode('utf-8', errors='ignore')
-        
-        if state.osee_ip and state.osee_connected_state:
-            if addr[0] != state.osee_ip: return
-        if '"type":"get"' in msg or '"type": "get"' in msg: return 
-
-        state.osee_last_rx_time = time.time()
-        if not state.osee_connected_state:
-            state.osee_connected_state = True
-            state.osee_ip = addr[0]
-            state.log(f"OSEE Found: {addr[0]}", "SUCCESS")
-
+        if state.mode != "BRIDGE" or state.osee_ip not in (None, addr[0]):
+            return
         try:
-            parts = msg.replace('}{', '}|{').split('|')
-            for part in parts: self.process_json(part)
-        except: pass
+            text = data.decode().strip()
+            decoder = json.JSONDecoder()
+            while text:
+                obj, end = decoder.raw_decode(text)
+                self.process_json(obj, addr[0])
+                text = text[end:].lstrip(" \r\n\t|\x00")
+        except (ValueError, RecursionError):
+            state.stats["invalid"] = state.stats.get("invalid", 0) + 1
 
-    def process_json(self, json_str):
-        try:
-            d = json.loads(json_str)
-            raw_val = d.get("value") or []
-            safe_list = [int(x) for x in raw_val]
-            if "pgmTally" in d.get("id", ""): state.pgm_list = safe_list
-            elif "pvwTally" in d.get("id", ""): state.pvw_list = safe_list
-        except: pass
+    def process_json(self, obj, ip):
+        if not isinstance(obj, dict) or obj.get("type") == "get" or "value" not in obj:
+            return
+        key = obj.get("id")
+        if key not in ("pgmTally", "pvwTally"):
+            return
+        bus = key[:3]
+        value = obj["value"]
+        raw = repr(value)[:120]
+        if state.raw.get(bus) != raw:
+            state.raw[bus] = raw
+            state.samples.append([time.strftime("%H:%M:%S"), bus, raw])
+        values = value if isinstance(value, list) else [value]
+        channels = []
+        valid = not values
+        for item in values:
+            token = str(item).strip().upper()
+            if token == AUX_ID:
+                ch = AUX_CHANNEL
+            elif re.fullmatch("[0-9]{1,3}", token):
+                ch = int(token)
+            else:
+                continue
+            if 0 <= ch <= VMIX_TALLY_LENGTH:
+                valid = True
+                if ch:
+                    channels.append(ch)
+        if valid:
+            if not state.osee_ip:
+                state.osee_ip = ip
+                state.osee_connected_state = True
+                state.log(f"OSEE Found: {ip}")
+            state.stats["osee_rx"] += 1
+            state.fresh[bus] = time.monotonic()
+        elif not state.osee_ip:
+            return
+        self.update(bus, channels)
+
+    def update(self, bus, channels):
+        attr = bus + "_list"
+        if getattr(state, attr) != channels:
+            setattr(state, attr, channels)
+            state.notify()
+
+    def expire(self, now):
+        for bus, timestamp in list(state.fresh.items()):
+            if now - timestamp >= TIMEOUT:
+                del state.fresh[bus]
+                self.update(bus, [])
+        if not state.fresh and state.osee_ip:
+            state.osee_ip = None
+            state.osee_connected_state = False
+            state.raw.clear()
+            state.log("OSEE timeout, searching", "WARNING")
 
     async def poll_loop(self):
         pgm = json.dumps({"id": "pgmTally", "type": "get", "value": []}).encode()
         pvw = json.dumps({"id": "pvwTally", "type": "get", "value": []}).encode()
+        discovery = 0
         while True:
+            now = time.monotonic()
+            self.expire(now)
             if state.mode == "BRIDGE":
-                if state.osee_ip:
+                target = state.osee_ip
+                if target or now >= discovery:
+                    if not target:
+                        discovery = now + 0.2
                     try:
-                        self.transport.sendto(pgm, (state.osee_ip, OSEE_PORT))
-                        self.transport.sendto(pvw, (state.osee_ip, OSEE_PORT))
-                    except: pass
-                if not state.osee_ip or (time.time() % 2 < 0.2):
-                    try:
-                        s = self.transport.get_extra_info('socket')
-                        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-                        self.transport.sendto(pgm, ('255.255.255.255', OSEE_PORT))
-                    except: pass
+                        for msg in (pgm, pvw):
+                            self.transport.sendto(msg, (target or "255.255.255.255", OSEE_PORT))
+                            state.stats["osee_tx"] += 1
+                    except OSError as exc:
+                        logger.warning("OSEE poll: %s", exc)
             await asyncio.sleep(POLL_INTERVAL)
+
 
 # --- PROXY/SNIFFER ---
 def smart_pad_tally(data_bytes):
@@ -249,13 +305,13 @@ def smart_pad_tally(data_bytes):
                     return f"{prefix}{digits}{padding}"
                 return match.group(0)
             return re.sub(r"(TALLY OK )(\d+)", padder, text).encode('utf-8')
-    except: pass
+    except Exception: logger.debug("Operation failed", exc_info=True)
     return data_bytes
 
 async def proxy_pipe(reader, writer, direction):
     try:
         while True:
-            data = await reader.read(4096)
+            data = await reader.readline() if direction == "VM->HL" else await reader.read(4096)
             if not data: break
             final_data = data
             if direction == "VM->HL":
@@ -265,13 +321,12 @@ async def proxy_pipe(reader, writer, direction):
             else: log_packet(direction, data)
             writer.write(final_data)
             await writer.drain()
-    except: pass
+    except Exception: logger.debug("Operation failed", exc_info=True)
     finally:
         try: writer.close()
-        except: pass
+        except Exception: logger.debug("Operation failed", exc_info=True)
 
 async def handle_proxy_mode(client_reader, client_writer):
-    state.active_writer = client_writer
     state.log("PROXY: Starting...", "INFO")
     remote_reader, remote_writer = None, None
     try:
@@ -284,102 +339,91 @@ async def handle_proxy_mode(client_reader, client_writer):
     except Exception as e:
         state.log(f"PROXY Error: {e}", "warn")
     finally:
-        state.active_writer = None
         client_writer.close()
         if remote_writer: remote_writer.close()
 
 # --- EMULATOR (BRIDGE) ---
 def get_emulator_tally_string():
-    if state.test_mode:
-        res = ["0"] * VMIX_TALLY_LENGTH
-        if state.test_pgm > 0 and state.test_pgm <= VMIX_TALLY_LENGTH:
-            res[state.test_pgm-1] = "1"
-        return f"TALLY OK {''.join(res)}\r\n"
-
     tally = ["0"] * VMIX_TALLY_LENGTH
-    for ch in state.pvw_list:
-        if 1 <= ch <= VMIX_TALLY_LENGTH: tally[ch-1] = "2"
-    for ch in state.pgm_list:
-        if 1 <= ch <= VMIX_TALLY_LENGTH: tally[ch-1] = "1"
+    for channels, code in (([state.test_pvw] if state.test_mode else state.pvw_list, "2"),
+                           ([state.test_pgm] if state.test_mode else state.pgm_list, "1")):
+        for ch in channels:
+            if 1 <= ch <= VMIX_TALLY_LENGTH:
+                tally[ch-1] = code
     return f"TALLY OK {''.join(tally)}\r\n"
 
+
 async def handle_bridge_mode(reader, writer):
-    state.active_writer = writer
-    sock = writer.get_extra_info('socket')
-    if sock:
-        try: sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        except: pass
-
-    addr = writer.get_extra_info('peername')
-    state.log(f"BRIDGE: Hollyland {addr[0]}", "SUCCESS")
-    state.hollyland_connected = True
-    
-    writer.write(b'VERSION OK 27.0.0.91\r\n')
+    event = state.clients[writer]
+    writer.write(b"VERSION OK 27.0.0.91\r\n")
     await writer.drain()
-
-    last_sent_str = None
-    last_heartbeat = time.time()
-    
+    pending = asyncio.create_task(reader.readline())
+    changed = asyncio.create_task(event.wait())
+    subscribed = False
+    last = None
+    deadline = time.monotonic() + 1
     try:
         while True:
-            try:
-                line_bytes = await asyncio.wait_for(reader.readline(), timeout=0.1)
-                if not line_bytes: break
-                line = line_bytes.decode().strip()
-                if not line: continue
-
-                if "SUBSCRIBE TALLY" in line:
-                    state.hollyland_subscribed = True
-                    curr = get_emulator_tally_string()
-                    resp = f"SUBSCRIBE OK TALLY Subscribed\r\n{curr}"
-                    writer.write(resp.encode())
-                    await writer.drain()
-                    last_sent_str = curr
-                    
-                elif "ACTS InputPreview" in line:
-                    found = False
-                    if state.test_mode:
-                         if state.test_pvw > 0:
-                             resp = f"ACTS OK InputPreview {state.test_pvw} 1\r\n"
-                             writer.write(resp.encode())
-                             found = True
+            ready, _ = await asyncio.wait(
+                (pending, changed), timeout=max(0, deadline-time.monotonic()) if subscribed else None,
+                return_when=asyncio.FIRST_COMPLETED)
+            if changed in ready:
+                event.clear()
+                changed = asyncio.create_task(event.wait())
+            if pending in ready:
+                line = pending.result()
+                if not line or b"QUIT" in line:
+                    break
+                pending = asyncio.create_task(reader.readline())
+                if line.strip() == b"SUBSCRIBE TALLY":
+                    subscribed = True
+                    last = None
+                    writer.write(b"SUBSCRIBE OK TALLY Subscribed\r\n")
+                elif b"ACTS" in line:
+                    preview = state.test_pvw if state.test_mode else next(iter(state.pvw_list), 0)
+                    if preview and b"ACTS InputPreview" in line:
+                        writer.write(f"ACTS OK InputPreview {preview} 1\r\n".encode())
                     else:
-                        if state.pvw_list:
-                            pvw_ch = state.pvw_list[0]
-                            resp = f"ACTS OK InputPreview {pvw_ch} 1\r\n"
-                            writer.write(resp.encode())
-                            found = True
-                    if not found: writer.write(b"ACTS ER No Input\r\n")
-                elif "ACTS" in line: writer.write(b"ACTS ER No Input\r\n")
-                elif "QUIT" in line: break
-
-            except asyncio.TimeoutError: pass
-            
-            if state.hollyland_subscribed:
-                current_str = get_emulator_tally_string()
-                now = time.time()
-                if (current_str != last_sent_str) or ((now - last_heartbeat) > 1.0):
-                    writer.write(current_str.encode())
-                    await writer.drain()
-                    last_sent_str = current_str
-                    last_heartbeat = now
-    except: pass
+                        writer.write(b"ACTS ER No Input\r\n")
+            current = get_emulator_tally_string()
+            now = time.monotonic()
+            if subscribed and (last != current or now >= deadline):
+                if last and last != current and state.changed_at:
+                    state.last_ms = round((now-state.changed_at)*1000, 3)
+                writer.write(current.encode())
+                state.stats["hl_tx"] += 1
+                last = current
+                deadline = now + 1
+            await asyncio.wait_for(writer.drain(), 2)
     finally:
-        state.hollyland_connected = False
-        state.hollyland_subscribed = False
-        state.active_writer = None
-        writer.close()
+        pending.cancel()
+        changed.cancel()
+        await asyncio.gather(pending, changed, return_exceptions=True)
+
 
 # --- MAIN ---
 async def vmix_tcp_dispatcher(reader, writer):
-    if state.mode == "PROXY": await handle_proxy_mode(reader, writer)
-    else: await handle_bridge_mode(reader, writer)
+    state.clients[writer] = asyncio.Event()
+    state.hollyland_connected = True
+    state.hollyland_client = writer.get_extra_info("peername")[0]
+    try:
+        handler = handle_proxy_mode if state.mode == "PROXY" else handle_bridge_mode
+        await handler(reader, writer)
+    except (OSError, ValueError) as exc:
+        state.log(str(exc), "WARNING")
+    finally:
+        state.clients.pop(writer, None)
+        state.hollyland_connected = bool(state.clients)
+        state.hollyland_client = next((w.get_extra_info("peername")[0] for w in state.clients), None)
+        writer.close()
+
 
 async def test_gen():
     while True:
         if state.test_mode:
             state.test_pgm = (state.test_pgm % 4) + 1
             state.test_pvw = (state.test_pgm % 4) + 1
+            state.notify()
         await asyncio.sleep(1.0)
 
 async def main():
@@ -388,7 +432,7 @@ async def main():
         with open(LOG_FILE, "w") as f: f.write("--- LOG START ---\n")
     
     await asyncio.start_server(http_handler, '0.0.0.0', WEB_PORT)
-    await loop.create_datagram_endpoint(lambda: OseeProtocol(), local_addr=('0.0.0.0', OSEE_PORT))
+    await loop.create_datagram_endpoint(lambda: OseeProtocol(), local_addr=('0.0.0.0', OSEE_PORT), allow_broadcast=True)
     await asyncio.start_server(vmix_tcp_dispatcher, '0.0.0.0', VMIX_PORT)
     asyncio.create_task(test_gen())
     print(f"=== TALLY BRIDGE {VERSION} STARTED ===")
@@ -407,7 +451,7 @@ h1{margin:0;font-size:24px;text-align:center;letter-spacing:1px;color:#fff}
 .static-val{font-family:monospace;color:#aaa}
 .status-badge{padding:4px 8px;border-radius:4px;font-size:12px;font-weight:bold;min-width:60px;text-align:center}
 .ok{background:#2f9e44;color:#fff}.fail{background:#e03131;color:#fff}.wait{background:#f59f00;color:#fff}
-.box-container{display:flex;justify-content:center;gap:5px;margin:20px 0}
+.box-container{display:flex;flex-wrap:wrap;justify-content:center;gap:5px;margin:20px 0}
 .box{width:40px;height:40px;background:#333;display:flex;align-items:center;justify-content:center;border-radius:4px;border:1px solid #444;font-weight:bold;font-size:18px}
 .red{background:#e03131;color:#fff;border-color:#ff8787;box-shadow:0 0 10px rgba(224,49,49,0.6)}
 .green{background:#2f9e44;color:#fff}
@@ -443,7 +487,7 @@ button.active{background:#e03131}
     </div>
     <div class="row">
         <span>Set HOLLYLAND Switcher IP address to:</span>
-        <span class="val">192.168.88.9</span>
+        <span id="localIp" class="val"></span>
     </div>
 
     <div id="tallyBoxes" class="box-container"></div>
@@ -478,6 +522,7 @@ button.active{background:#e03131}
     </details>
 </div>
 
+<details><summary>OSEE / AUX diagnostics</summary><pre style="white-space:pre-wrap" id="raw"></pre></details>
 <div class="log-win" id="lg"></div>
 
 <script>
@@ -490,7 +535,7 @@ function toggleTest(){ fetch('/api/toggle_test').then(()=>update()); }
 
 function update(){
     fetch('/api/status').then(r=>r.json()).then(d=>{
-        // Status Indicators
+        document.getElementById('raw').textContent = 'Dispatch ms: '+d.last_dispatch_ms+'\\n'+d.osee_samples.map(x=>x.join(' ')).join('\\n');
         const so = document.getElementById('stOsee');
         so.className = d.osee_connected ? "status-badge ok" : "status-badge fail";
         so.innerText = d.osee_connected ? "CONNECTED" : "SEARCHING";
@@ -500,6 +545,7 @@ function update(){
         sh.innerText = d.hollyland_connected ? "CONNECTED" : "WAITING";
 
         // IPs
+        document.getElementById("localIp").textContent = location.hostname;
         document.getElementById('oseeIp').innerText = d.osee_ip || "Scanning...";
         
         // Advanced Fields Sync

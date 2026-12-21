@@ -1,3 +1,5 @@
+**[v27-rc1 • установка, быстрые обновления и тест AUX](V27.md)** — ниже описание v26.
+
 # OSEE <> Hollyland Tally Bridge (Mikrotik Edition)
 
 A lightweight bridge running on Mikrotik (Docker) to synchronize Tally lights between **OSEE GoStream** switchers and **Hollyland Wireless Tally** systems.
